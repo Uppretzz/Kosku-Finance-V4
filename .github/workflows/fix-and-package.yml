@@ -1,0 +1,299 @@
+name: Fix KosKu Source and Package
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# This workflow fixes, tests, builds, and uploads artifacts. Git changes remain manual.
+env:
+  FLUTTER_VERSION: '3.50.1'
+
+jobs:
+  fix:
+    name: Migrate, fix, analyze, test, and package source
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Install existing dependencies
+        run: flutter pub get
+
+      # Flutter 3.50 formally deprecates the in-SDK Material library.
+      # Add its standalone package before applying the official migration.
+      - name: Add standalone Material package
+        run: flutter pub add material_ui
+
+      - name: Migrate Material imports
+        run: dart fix --apply --code=migrate_design_widgets
+
+      # Handles the reported lint fixes: braces, imports, underscores,
+      # null-aware collection elements, and unnecessary interpolation braces.
+      - name: Apply Dart analyzer fixes
+        run: dart fix --apply
+
+      # Keep the calendar's selected-day totals visible instead of deleting
+      # the currently unused dayIncome/dayExpense calculations.
+      - name: Restore selected-day calendar totals
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path('lib/ui/screens.dart')
+          source = path.read_text(encoding='utf-8')
+          old = """            SectionHeading(DateFormat('EEEE, d MMMM', 'id_ID').format(_selected)),
+                      const SizedBox(height: 9),
+                      Expanded(child: dayItems.isEmpty"""
+          new = """            SectionHeading(DateFormat('EEEE, d MMMM', 'id_ID').format(_selected)),
+                      const SizedBox(height: 9),
+                      GlassSurface(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text('Pemasukan hari ini', style: Theme.of(context).textTheme.bodySmall),
+                                  const SizedBox(height: 4),
+                                  Text(Money.format(dayIncome), style: const TextStyle(color: incomeGreen, fontWeight: FontWeight.w900)),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text('Pengeluaran hari ini', style: Theme.of(context).textTheme.bodySmall),
+                                  const SizedBox(height: 4),
+                                  Text(Money.format(dayExpense), style: const TextStyle(color: expenseRed, fontWeight: FontWeight.w900)),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 9),
+                      Expanded(child: dayItems.isEmpty"""
+          if old in source:
+              path.write_text(source.replace(old, new, 1), encoding='utf-8')
+          elif 'Pemasukan hari ini' not in source or 'Pengeluaran hari ini' not in source:
+              raise SystemExit('Calendar insertion point not found; refusing to create an incomplete source archive.')
+          else:
+              print('Selected-day income and expense summary is already present.')
+          PY
+
+      - name: Re-run automatic Dart fixes and format
+        run: |
+          dart fix --apply
+          dart format lib test
+
+      # Dart's automatic fixer does not currently add blocks for this lint.
+      # Read the analyzer output and wrap each reported single-statement if.
+      - name: Fix remaining flow-control braces
+        shell: bash
+        run: |
+          set +e
+          flutter analyze > "$RUNNER_TEMP/analyze-before-brace-fix.log" 2>&1
+          set -e
+          python3 - "$RUNNER_TEMP/analyze-before-brace-fix.log" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          log_text = Path(sys.argv[1]).read_text(encoding='utf-8', errors='replace')
+          pattern = re.compile(
+              r"(?P<path>[A-Za-z0-9_./-]+\.dart):(?P<line>\d+):\d+.*?"
+              r"curly_braces_in_flow_control_structures"
+          )
+          reported = {}
+          for match in pattern.finditer(log_text):
+              reported.setdefault(match.group('path'), set()).add(int(match.group('line')))
+
+          def skip_string(source, index):
+              quote = source[index]
+              triple = source.startswith(quote * 3, index)
+              delimiter = quote * 3 if triple else quote
+              cursor = index + len(delimiter)
+              while cursor < len(source):
+                  if source[cursor] == '\\':
+                      cursor += 2
+                      continue
+                  if source.startswith(delimiter, cursor):
+                      return cursor + len(delimiter)
+                  cursor += 1
+              raise ValueError('Unterminated string literal')
+
+          def skip_comment_or_string(source, index):
+              if source.startswith('//', index):
+                  end = source.find('\n', index)
+                  return len(source) if end < 0 else end
+              if source.startswith('/*', index):
+                  end = source.find('*/', index + 2)
+                  if end < 0:
+                      raise ValueError('Unterminated block comment')
+                  return end + 2
+              if source[index] in '\'\"':
+                  return skip_string(source, index)
+              return None
+
+          def matching_paren(source, opening):
+              depth = 0
+              cursor = opening
+              while cursor < len(source):
+                  skipped = skip_comment_or_string(source, cursor)
+                  if skipped is not None:
+                      cursor = skipped
+                      continue
+                  if source[cursor] == '(':
+                      depth += 1
+                  elif source[cursor] == ')':
+                      depth -= 1
+                      if depth == 0:
+                          return cursor
+                  cursor += 1
+              raise ValueError('Could not find closing parenthesis for if condition')
+
+          def statement_semicolon(source, start):
+              parens = brackets = braces = 0
+              cursor = start
+              while cursor < len(source):
+                  skipped = skip_comment_or_string(source, cursor)
+                  if skipped is not None:
+                      cursor = skipped
+                      continue
+                  char = source[cursor]
+                  if char == '(':
+                      parens += 1
+                  elif char == ')':
+                      parens -= 1
+                  elif char == '[':
+                      brackets += 1
+                  elif char == ']':
+                      brackets -= 1
+                  elif char == '{':
+                      braces += 1
+                  elif char == '}':
+                      braces -= 1
+                  elif char == ';' and parens == 0 and brackets == 0 and braces == 0:
+                      return cursor
+                  cursor += 1
+              raise ValueError('Could not find end of the reported if statement')
+
+          changed_files = 0
+          changed_statements = 0
+          for relative_path, line_numbers in reported.items():
+              path = Path(relative_path)
+              if not path.is_file():
+                  raise SystemExit(f'Analyzer referenced a missing file: {relative_path}')
+              source = path.read_text(encoding='utf-8')
+              line_starts = [0]
+              line_starts.extend(match.end() for match in re.finditer('\n', source))
+              edits = []
+              for line_number in sorted(line_numbers):
+                  if line_number < 1 or line_number > len(line_starts):
+                      raise SystemExit(f'Invalid analyzer line: {relative_path}:{line_number}')
+                  body_start = line_starts[line_number - 1]
+                  search_start = line_starts[max(0, line_number - 9)]
+                  candidates = list(re.finditer(r'\bif\s*\(', source[search_start:body_start]))
+                  found = None
+                  for candidate in reversed(candidates):
+                      if_position = search_start + candidate.start()
+                      opening = if_position + candidate.group().rfind('(')
+                      closing = matching_paren(source, opening)
+                      if closing < body_start and source[closing + 1:body_start].strip() == '':
+                          found = (if_position, closing)
+                          break
+                  if found is None:
+                      raise SystemExit(f'Could not locate if condition for {relative_path}:{line_number}')
+                  _, closing = found
+                  cursor = closing + 1
+                  while cursor < len(source) and source[cursor].isspace():
+                      cursor += 1
+                  if cursor < len(source) and source[cursor] == '{':
+                      continue
+                  end_semicolon = statement_semicolon(source, cursor)
+                  edits.append((closing + 1, ' {'))
+                  edits.append((end_semicolon + 1, '}'))
+                  changed_statements += 1
+              if edits:
+                  for position, insertion in sorted(edits, reverse=True):
+                      source = source[:position] + insertion + source[position:]
+                  path.write_text(source, encoding='utf-8')
+                  changed_files += 1
+
+          print(f'Added braces to {changed_statements} if-statements across {changed_files} Dart files.')
+          PY
+          dart format lib test
+
+      # Ensure the Android build workflow runs on the repository's master branch.
+      - name: Fix build workflow branch trigger
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('.github/workflows/build-apk.yml')
+          text = path.read_text(encoding='utf-8')
+          old = '    branches: [main]'
+          new = '    branches: [master]'
+          if old in text:
+              path.write_text(text.replace(old, new, 1), encoding='utf-8')
+          elif new not in text:
+              raise SystemExit('Could not find the expected branch trigger in build-apk.yml')
+          PY
+
+      # Create the source artifact before analysis so it is still downloadable
+      # if a new analyzer finding or test failure appears.
+      - name: Package fixed source
+        shell: bash
+        run: |
+          zip -qr "$RUNNER_TEMP/KosKu-Finance-Fixed-Source.zip" . \
+            -x '.git/*' '.dart_tool/*' 'build/*' '.idea/*' '.vscode/*' \
+               'android/.gradle/*' 'android/local.properties' \
+               '.flutter-plugins' '.flutter-plugins-dependencies'
+          unzip -t "$RUNNER_TEMP/KosKu-Finance-Fixed-Source.zip"
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Run tests
+        run: flutter test
+
+      - name: Build release APK
+        run: flutter build apk --release
+
+      - name: Upload corrected source archive
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: KosKu-Finance-Fixed-Source
+          path: ${{ runner.temp }}/KosKu-Finance-Fixed-Source.zip
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload release APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: KosKu-Finance-APK
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
+          
