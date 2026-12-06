@@ -1,3 +1,4 @@
+
 plugins {
     id 'com.android.application'
     id 'org.jetbrains.kotlin.android'
@@ -26,6 +27,13 @@ android {
         targetSdk flutter.targetSdkVersion
         versionCode flutter.versionCode
         versionName flutter.versionName
+    }
+
+    // Gunakan debug signing untuk APK Release sementara.
+    buildTypes {
+        release {
+            signingConfig signingConfigs.debug
+        }
     }
 }
 
